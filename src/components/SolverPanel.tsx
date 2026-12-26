@@ -31,6 +31,8 @@ import type {
   SolvedBy,
   SolvedGrid,
   SolverStats,
+  SolverStatus,
+  SolveUniqueness,
 } from '@/types';
 import { useSolver } from '@/hooks/useSolver';
 import { PicrossBoard } from './PicrossBoard';
@@ -54,28 +56,28 @@ interface SolverPanelProps {
   readonly onRequestFocus?: (target: HintLineFocusTarget, source: HintErrorSource) => void;
 }
 
-function statusLabel(status: string): string {
+function statusLabel(status: SolverStatus, hasGrid: boolean): string {
   switch (status) {
     case 'idle':
       return '待機中';
     case 'running':
-      return '解析中...';
+      return hasGrid ? '解けました。ほかの解を確認中...' : '解析中...';
     case 'solved':
       return '解けました';
     case 'unsolvable':
       return '解なし';
+    case 'timeout':
+      return '時間切れ';
     case 'contradiction':
       return 'ヒントに矛盾';
     case 'invalid-hints':
       return 'ヒントが不正';
     case 'failed':
       return '解析できませんでした';
-    default:
-      return status;
   }
 }
 
-function statusDotTone(status: string): 'success' | 'progress' | 'danger' | 'neutral' {
+function statusDotTone(status: SolverStatus): 'success' | 'progress' | 'danger' | 'neutral' {
   switch (status) {
     case 'solved':
       return 'success';
@@ -101,6 +103,7 @@ function frameTypeLabel(type: ReplayFrame['type']): string {
   switch (type) {
     case 'progress':
       return '探索中';
+    case 'found':
     case 'solved':
       return '解確定';
     case 'contradiction':
@@ -181,6 +184,22 @@ function ContradictionAlert({
 }
 
 // ----------------------------------------------------------------------------
+// 解が1つに決まらなかった場合の注意
+// ----------------------------------------------------------------------------
+function UniquenessAlert({ uniqueness }: { readonly uniqueness: SolveUniqueness }) {
+  if (uniqueness === 'unique') return null;
+  return (
+    <Alert tone="warning">
+      {uniqueness === 'multiple' ? (
+        <p>このヒントには解が複数あります。表示しているのは、そのうちの1つです。</p>
+      ) : (
+        <p>解は見つかりましたが、ほかに解がないかは確認しきれていません。</p>
+      )}
+    </Alert>
+  );
+}
+
+// ----------------------------------------------------------------------------
 // 統計パネル（「解析結果」として表示。デバッグ情報然とした見せ方を避ける）
 // ----------------------------------------------------------------------------
 function StatsPanel({ stats, solvedBy }: { readonly stats: SolverStats; readonly solvedBy?: SolvedBy }) {
@@ -190,7 +209,7 @@ function StatsPanel({ stats, solvedBy }: { readonly stats: SolverStats; readonly
     solvedBy === 'humanistic'
       ? '論理だけで解けました（仮定なし）'
       : solvedBy === 'backtrack'
-        ? `${stats.assumptionCount}回の仮定を経て解けました`
+        ? `仮定を使って解けました（合計${stats.assumptionCount}回）`
         : null;
 
   return (
@@ -385,14 +404,10 @@ export function SolverPanel({
   focus,
   onRequestFocus,
 }: SolverPanelProps) {
-  const { status, grid, message, target, count, stats, solvedBy, frames, solve, reset } = useSolver();
+  const { status, grid, message, target, count, stats, solvedBy, uniqueness, frames, solve, cancel, reset } = useSolver();
 
   // ヒントが変わったら、前のヒントに対する解答を残さない。
-  const [prevHints, setPrevHints] = useState({ rowHints, colHints });
-  if (rowHints !== prevHints.rowHints || colHints !== prevHints.colHints) {
-    setPrevHints({ rowHints, colHints });
-    reset();
-  }
+  useEffect(() => reset, [rowHints, colHints, reset]);
 
   const [replayOpen, setReplayOpen] = useState(false);
   const [replayIndex, setReplayIndex] = useState(0);
@@ -442,6 +457,7 @@ export function SolverPanel({
     onGridChange?.(displayGrid);
   }, [displayGrid, onGridChange]);
 
+  const isRunning = status === 'running';
   const canSolve = !validation.hasError;
 
   const handleSolve = () => {
@@ -460,17 +476,17 @@ export function SolverPanel({
           <Button
             variant="primary"
             onClick={handleSolve}
-            disabled={!canSolve}
+            disabled={!canSolve || isRunning}
             title={canSolve ? undefined : '入力エラーを修正してから実行してください'}
           >
             解く
           </Button>
-          <Button variant="secondary" onClick={reset}>
-            リセット
+          <Button variant="secondary" onClick={isRunning ? cancel : reset}>
+            {isRunning ? '中止' : 'リセット'}
           </Button>
           <span className="ml-2 flex items-center gap-1.5 text-sm text-slate-600">
             <StatusDot tone={statusDotTone(status)} />
-            状態: {statusLabel(status)}
+            状態: {statusLabel(status, grid !== null)}
             <Badge tone="neutral" className="ml-1">
               試行回数: {count}
             </Badge>
@@ -495,6 +511,14 @@ export function SolverPanel({
           source="solver-unsolvable"
         />
       )}
+
+      {status === 'timeout' && (
+        <Alert tone="warning">
+          <p>時間内に判定できませんでした。解がないと決まったわけではありません。</p>
+          <p className="text-xs opacity-80">表示しているのは探索の途中の盤面で、確定したものではありません。</p>
+        </Alert>
+      )}
+      {status === 'solved' && uniqueness && <UniquenessAlert uniqueness={uniqueness} />}
 
       <PicrossBoard
         rowHints={rowHints}
@@ -522,7 +546,7 @@ export function SolverPanel({
         />
       )}
 
-      {stats && <StatsPanel stats={stats} solvedBy={solvedBy} />}
+      {stats && !isRunning && <StatsPanel stats={stats} solvedBy={solvedBy} />}
     </div>
   );
 }

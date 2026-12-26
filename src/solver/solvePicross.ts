@@ -2,292 +2,62 @@
 // solvePicross.ts
 // Picrossソルバーのコアロジック（純粋関数 + ジェネレーター）。
 //
+// 解き方:
+// 1. 論理推論: 各ラインの確定マスを lineSolver で求め、変化したラインと
+//    交差するラインだけを、変化がなくなるまで見直す。
+// 2. 試し置き: 未確定のマスに塗り/空を1つずつ仮定して論理推論を進める。
+//    片方が矛盾すれば、もう片方で確定できる。
+// 3. 分岐: 試し置きでも決まらなければ、最も多くのマスが決まるマスで
+//    分岐する。盤面は複製せず、変更したマスだけを記録して元に戻す。
+//
+// 解が見つかった後も、2つ目の解が見つかるか、ないと分かるまで探索を続ける。
+// 時間の上限に達した場合は「解なし」と区別し、timeout か、
+// 解が1つ見つかっていれば uniqueness: 'unknown' の solved を返す。
+//
 // 設計方針:
-// - window や DOM には一切触れない。入力はヒントのみ、出力は SolverEvent の列。
+// - window や DOM には一切触れない（Web Worker で動かす）。
 // - ヒントの形式と1行/1列ごとの長さは hintValidation.ts が事前に検証する。
 //   行と列の合計の不一致だけは、探索前にここで検出して invalid-hints を返す。
-// - 試行回数の上限判定・タイマー駆動・段階的yieldの間引きはUI/駆動層の責務。
-//   このファイルが持つのは「何手ごとにprogressイベントを出すか」という
-//   progressInterval オプションのみ。
-// - Web Worker化する場合、このファイルをそのまま worker 側にバンドルし、
-//   呼び出し側で `for (const event of solvePicross(hints)) postMessage(event)`
-//   のように橋渡しするだけで済むよう、yield する値は構造化複製可能な
-//   プレーンオブジェクトのみで構成している。
+// - yield する値は、Worker から送れるプレーンオブジェクトのみで構成する。
 // ============================================================================
 
+import { createLineSolver } from '@/solver/lineSolver';
 import type {
-  CellValue,
-  Line,
   Grid,
-  SolvedGrid,
+  HintErrorTarget,
   LineHint,
   PicrossHints,
-  SolverEvent,
-  SolverStats,
-  SolvePicrossOptions,
   PicrossSolverGenerator,
+  SolvedBy,
+  SolvedGrid,
+  SolvePicrossOptions,
+  SolverStats,
+  SolveUniqueness,
 } from '@/types';
 
-const DEFAULT_PROGRESS_INTERVAL = 10;
+export const DEFAULT_TIME_LIMIT_MS = 10_000;
 
-// ----------------------------------------------------------------------------
-// ラインがヒントと完全一致するか判定
-// ----------------------------------------------------------------------------
-function isValidLine(line: Line, hints: LineHint): boolean {
-  const segments: number[] = [];
-  let count = 0;
-  for (const cell of line) {
-    if (cell === 1) {
-      count++;
-    } else if (count > 0) {
-      segments.push(count);
-      count = 0;
-    }
-  }
-  if (count > 0) segments.push(count);
-  if (segments.length !== hints.length) return false;
-  return segments.every((seg, i) => seg === hints[i]);
+type Filled = 0 | 1;
+
+/** 分岐点。alternative は、まだ試していない側の値。 */
+interface Branch {
+  readonly trailLength: number;
+  readonly cell: number;
+  alternative: Filled | null;
 }
 
-// ----------------------------------------------------------------------------
-// 途中まで埋まったラインがヒントに矛盾しないか判定（前方一致チェック）
-// ----------------------------------------------------------------------------
-function isValidSoFarLine(line: Line, hints: LineHint): boolean {
-  const segments: number[] = [];
-  let count = 0;
-  for (const cell of line) {
-    if (cell === 1) {
-      count++;
-    } else if (count > 0) {
-      segments.push(count);
-      count = 0;
-    }
-  }
-  if (count > 0) segments.push(count);
-  for (let i = 0; i < segments.length; i++) {
-    if (i >= hints.length || segments[i] > hints[i]) return false;
-  }
-  return segments.length <= hints.length;
-}
-
-// ----------------------------------------------------------------------------
-// 指定された長さとヒントから、可能なラインの全パターンを生成
-// ----------------------------------------------------------------------------
-function getLinePossibilities(length: number, hints: LineHint): CellValue[][] {
-  function helper(remainingHints: readonly number[], idx: number, line: CellValue[]): CellValue[][] {
-    if (remainingHints.length === 0) {
-      if (line.length <= length) {
-        const padded = line.concat(Array(length - line.length).fill(0 as CellValue));
-        return [padded];
-      }
-      return [];
-    }
-    const result: CellValue[][] = [];
-    const sumRest = remainingHints.reduce((a, b) => a + b, 0);
-    const maxStart = length - sumRest - (remainingHints.length - 1);
-    for (let i = idx; i <= maxStart; i++) {
-      const gap: CellValue[] = Array(i - line.length).fill(0 as CellValue);
-      const block: CellValue[] = Array(remainingHints[0]).fill(1 as CellValue);
-      let newLine: CellValue[] = line.concat(gap, block);
-      if (newLine.length < length) newLine = newLine.concat([0 as CellValue]);
-      result.push(...helper(remainingHints.slice(1), newLine.length, newLine));
-    }
-    return result;
-  }
-  return helper(hints, 0, []);
-}
-
-// ----------------------------------------------------------------------------
-// 既に確定しているセル情報で候補を絞り込む
-// fixed の各要素: -1 (未確定) または 0/1 (確定値)
-// ----------------------------------------------------------------------------
-function filterPossibilitiesByFixed(
-  possibilities: readonly CellValue[][],
-  fixed: Line
-): CellValue[][] {
-  return possibilities.filter((poss) =>
-    poss.every((v, i) => fixed[i] === undefined || fixed[i] === -1 || fixed[i] === v)
-  );
-}
-
-// ----------------------------------------------------------------------------
-// 候補リストから、全候補で同じ値になるセルを確定値として抽出
-// 戻り値の各要素: -1 (未確定/まだ全候補で一致していない) または 0/1 (確定)
-// ----------------------------------------------------------------------------
-function getCertaintiesFromPoss(possList: readonly CellValue[][]): CellValue[] | null {
-  if (!possList || possList.length === 0 || possList[0].length === 0) return null;
-  const length = possList[0].length;
-  return Array.from({ length }, (_, i) => {
-    const values = new Set(possList.map((row) => row[i]));
-    return values.size === 1 ? (values.values().next().value as CellValue) : (-1 as CellValue);
-  });
-}
-
-interface HumanisticResultBase {
-  readonly grid: Grid;
-  readonly rowPoss: readonly CellValue[][][];
-  readonly colPoss: readonly CellValue[][][];
-  readonly count: number;
-}
-
-interface HumanisticOkResult extends HumanisticResultBase {
-  readonly error?: undefined;
-  readonly errorTarget?: undefined;
-}
-
-interface HumanisticErrorResult extends HumanisticResultBase {
-  readonly error: string;
-  readonly errorTarget: { type: 'row' | 'col'; index: number };
-}
-
-type HumanisticResult = HumanisticOkResult | HumanisticErrorResult;
-
-// ----------------------------------------------------------------------------
-// ヒューマンスティック法（人間的な論理）で確定できるセルを埋める
-// 1巡ごとに、その時点の盤面を途中経過として yield する。
-// ----------------------------------------------------------------------------
-function* applyHumanistic(
-  rowHints: readonly LineHint[],
-  colHints: readonly LineHint[]
-): Generator<{ readonly grid: Grid; readonly count: number }, HumanisticResult, void> {
-  const height = rowHints.length;
-  const width = colHints.length;
-  const grid: CellValue[][] = Array.from({ length: height }, () =>
-    Array(width).fill(-1 as CellValue)
-  );
-
-  const rowPoss: CellValue[][][] = rowHints.map((h) => getLinePossibilities(width, h));
-  const colPoss: CellValue[][][] = colHints.map((h) => getLinePossibilities(height, h));
-
-  let changed = true;
-  let count = 0;
-  let dirtyRows = Array(height).fill(true);
-  let dirtyCols = Array(width).fill(true);
-
-  while (changed) {
-    changed = false;
-    count++;
-
-    for (let i = 0; i < height; i++) {
-      if (dirtyRows[i]) {
-        rowPoss[i] = filterPossibilitiesByFixed(rowPoss[i], grid[i]);
-        if (rowPoss[i].length === 0) {
-          return {
-            grid,
-            rowPoss,
-            colPoss,
-            count,
-            error: `行${i + 1}で矛盾`,
-            errorTarget: { type: 'row', index: i },
-          };
-        }
-      }
-    }
-
-    const rowCerts: (CellValue[] | null)[] = Array(height).fill(null);
-    for (let i = 0; i < height; i++) {
-      if (dirtyRows[i]) {
-        rowCerts[i] = getCertaintiesFromPoss(rowPoss[i]);
-      }
-    }
-    for (let i = 0; i < height; i++) {
-      const cert = rowCerts[i];
-      if (!cert) continue;
-      for (let j = 0; j < width; j++) {
-        if (cert[j] !== -1 && grid[i][j] === -1) {
-          grid[i][j] = cert[j];
-          changed = true;
-          dirtyCols[j] = true;
-        }
-      }
-    }
-
-    // ここで消す。列の処理で付く印は、次の巡回で行を見直すために残す。
-    dirtyRows = dirtyRows.map(() => false);
-
-    for (let j = 0; j < width; j++) {
-      if (dirtyCols[j]) {
-        const col = grid.map((row) => row[j]);
-        colPoss[j] = filterPossibilitiesByFixed(colPoss[j], col);
-        if (colPoss[j].length === 0) {
-          return {
-            grid,
-            rowPoss,
-            colPoss,
-            count,
-            error: `列${j + 1}で矛盾`,
-            errorTarget: { type: 'col', index: j },
-          };
-        }
-      }
-    }
-
-    const colCerts: (CellValue[] | null)[] = Array(width).fill(null);
-    for (let j = 0; j < width; j++) {
-      if (dirtyCols[j]) {
-        colCerts[j] = getCertaintiesFromPoss(colPoss[j]);
-      }
-    }
-    for (let j = 0; j < width; j++) {
-      const cert = colCerts[j];
-      if (!cert) continue;
-      for (let i = 0; i < height; i++) {
-        if (cert[i] !== -1 && grid[i][j] === -1) {
-          grid[i][j] = cert[i];
-          changed = true;
-          dirtyRows[i] = true;
-        }
-      }
-    }
-
-    dirtyCols = dirtyCols.map(() => false);
-
-    if (changed) yield { grid: grid.map((row) => [...row]), count };
-  }
-
-  return { grid, rowPoss, colPoss, count };
-}
+class TimeLimitError extends Error {}
 
 /** 全ヒントの合計（塗るマスの総数）。 */
 function sumHints(lines: readonly LineHint[]): number {
   return lines.reduce((total, line) => total + line.reduce((a, b) => a + b, 0), 0);
 }
 
-// ----------------------------------------------------------------------------
-// solvePicross: ピクロスを解くジェネレーター本体
-//
-// 公開API:
-//   for (const event of solvePicross({ rowHints, colHints })) { ... }
-//
-// 呼び出し側がジェネレーターを自分のペースで .next() することで、
-// 同期的にも・タイマー/rAFで間引いても・Worker内で回しても利用できる。
-//
-// 各イベントは stats（SolverStats）を持つ。stats.count は従来の count と
-// 同値であり、トップレベルの count フィールドは後方互換のために残している。
-// ----------------------------------------------------------------------------
 export function* solvePicross(
-  hints: PicrossHints,
-  options: SolvePicrossOptions = {}
+  { rowHints, colHints }: PicrossHints,
+  { timeLimitMs = DEFAULT_TIME_LIMIT_MS }: SolvePicrossOptions = {}
 ): PicrossSolverGenerator {
-  const { rowHints, colHints } = hints;
-  const progressInterval = options.progressInterval ?? DEFAULT_PROGRESS_INTERVAL;
-
-  const height = rowHints.length;
-  const width = colHints.length;
-
   const startTime = performance.now();
-  const elapsedMs = (): number => performance.now() - startTime;
-
-  // 仮定（バックトラックでの分岐試行）回数と、到達した最大深度を通算で追跡する。
-  const assumptionCount = { value: 0 };
-  const maxDepth = { value: 0 };
-
-  const makeStats = (count: number): SolverStats => ({
-    count,
-    assumptionCount: assumptionCount.value,
-    maxDepth: maxDepth.value,
-    elapsedMs: elapsedMs(),
-  });
 
   const rowTotal = sumHints(rowHints);
   const colTotal = sumHints(colHints);
@@ -300,135 +70,281 @@ export function* solvePicross(
     return;
   }
 
-  // --- フェーズ1: ヒューマンスティック法で埋められるだけ埋める ---
-  const humanistic = applyHumanistic(rowHints, colHints);
-  let step = humanistic.next();
-  while (!step.done) {
-    if (progressInterval > 0) {
-      yield {
-        type: 'progress',
-        grid: step.value.grid,
-        count: step.value.count,
-        phase: 'humanistic',
-        stats: makeStats(step.value.count),
-      };
+  const height = rowHints.length;
+  const width = colHints.length;
+  const cells = new Int8Array(height * width).fill(-1);
+  /** 値を決めたマスの履歴。ここまで戻す、という形で仮定を取り消す。 */
+  const trail: number[] = [];
+
+  const maxBlocks = [...rowHints, ...colHints].reduce((max, hint) => Math.max(max, hint.length), 0);
+  const lineSolver = createLineSolver(Math.max(height, width), maxBlocks);
+
+  const dirtyRows = new Set<number>(rowHints.keys());
+  const dirtyCols = new Set<number>(colHints.keys());
+
+  let passCount = 0;
+  let assumptionCount = 0;
+  let maxDepth = 0;
+
+  const makeStats = (): SolverStats => ({
+    count: passCount + assumptionCount,
+    assumptionCount,
+    maxDepth,
+    elapsedMs: performance.now() - startTime,
+  });
+
+  const snapshot = (): Grid =>
+    Array.from({ length: height }, (_, row) =>
+      Array.from(cells.subarray(row * width, (row + 1) * width), (cell) => cell as -1 | Filled)
+    );
+
+  /** 1ラインを見直し、決まったマスと交差するラインに印を付ける。矛盾すれば false。 */
+  const updateLine = (type: 'row' | 'col', index: number): boolean => {
+    if (performance.now() - startTime > timeLimitMs) throw new TimeLimitError();
+
+    const isRow = type === 'row';
+    const hint = isRow ? rowHints[index] : colHints[index];
+    const length = isRow ? width : height;
+    const offset = isRow ? index * width : index;
+    const step = isRow ? 1 : width;
+    const crossing = isRow ? dirtyCols : dirtyRows;
+    const { line } = lineSolver;
+
+    for (let i = 0; i < length; i++) line[i] = cells[offset + i * step];
+    if (!lineSolver.solve(hint, length)) return false;
+    for (let i = 0; i < length; i++) {
+      const cell = offset + i * step;
+      if (cells[cell] === line[i]) continue;
+      cells[cell] = line[i];
+      trail.push(cell);
+      crossing.add(i);
     }
-    step = humanistic.next();
-  }
-  const humanisticResult = step.value;
-  if (humanisticResult.error) {
-    const event: SolverEvent = {
-      type: 'contradiction',
-      message: humanisticResult.error,
-      target: humanisticResult.errorTarget,
-      grid: humanisticResult.grid,
-      count: humanisticResult.count,
-      phase: 'humanistic',
-      stats: makeStats(humanisticResult.count),
-    };
-    yield event;
-    return;
-  }
+    return true;
+  };
 
-  const humanisticCount = humanisticResult.count;
+  /** 印の付いた行と列を1巡だけ見直す。矛盾したら、そのラインを返す。 */
+  const runPass = (): HintErrorTarget | null => {
+    for (const [type, dirty] of [['row', dirtyRows], ['col', dirtyCols]] as const) {
+      for (const index of dirty) {
+        dirty.delete(index);
+        if (!updateLine(type, index)) return { type, index };
+      }
+    }
+    return null;
+  };
 
-  // 全マスが確定していれば、全候補がヒントを満たすことも確認済みなので探索は不要。
-  if (humanisticResult.grid.every((row) => row.every((cell) => cell !== -1))) {
-    yield {
+  /** マスの値を仮定し、論理推論を変化がなくなるまで進める。矛盾すれば false。 */
+  const assign = (cell: number, value: Filled): boolean => {
+    cells[cell] = value;
+    trail.push(cell);
+    dirtyRows.add(Math.floor(cell / width));
+    dirtyCols.add(cell % width);
+    while (dirtyRows.size > 0 || dirtyCols.size > 0) {
+      if (runPass()) {
+        dirtyRows.clear();
+        dirtyCols.clear();
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const undoTo = (trailLength: number) => {
+    while (trail.length > trailLength) cells[trail.pop()!] = -1;
+  };
+
+  const assume = (cell: number, value: Filled, depth: number): boolean => {
+    assumptionCount++;
+    maxDepth = Math.max(maxDepth, depth);
+    return assign(cell, value);
+  };
+
+  /** 上下左右のうち、確定しているマス（または盤面の端）の数。 */
+  const countKnownNeighbors = (cell: number): number => {
+    const col = cell % width;
+    return (
+      Number(col === 0 || cells[cell - 1] !== -1) +
+      Number(col === width - 1 || cells[cell + 1] !== -1) +
+      Number(cell < width || cells[cell - width] !== -1) +
+      Number(cell >= cells.length - width || cells[cell + width] !== -1)
+    );
+  };
+
+  /**
+   * 未確定のマスに両方の値を試す。片方だけ矛盾したマスは確定させ、
+   * 1つも確定できなくなるまで繰り返す。
+   * 戻り値は、矛盾したら 'contradiction'、全マスが決まったら 'filled'、
+   * どちらでもなければ次に分岐するマス。
+   */
+  const probe = function* (
+    depth: number
+  ): Generator<void, 'contradiction' | 'filled' | { cell: number; value: Filled }, void> {
+    for (;;) {
+      // 周りが決まっているマスほど矛盾が見つかりやすいので、先に試す。
+      const targets: { cell: number; known: number }[] = [];
+      cells.forEach((value, cell) => {
+        if (value === -1) targets.push({ cell, known: countKnownNeighbors(cell) });
+      });
+      if (targets.length === 0) return 'filled';
+      targets.sort((a, b) => b.known - a.known);
+
+      let progressed = false;
+      let best: { cell: number; value: Filled } | null = null;
+      let bestMin = -1;
+      let bestMax = -1;
+
+      for (const { cell } of targets) {
+        if (cells[cell] !== -1) continue;
+
+        const start = trail.length;
+        const canFill = assume(cell, 1, depth + 1);
+        const filledGain = trail.length - start;
+        undoTo(start);
+        const canEmpty = assume(cell, 0, depth + 1);
+        const emptyGain = trail.length - start;
+        undoTo(start);
+
+        if (!canFill && !canEmpty) return 'contradiction';
+        if (!canFill || !canEmpty) {
+          assign(cell, canFill ? 1 : 0);
+          progressed = true;
+          yield;
+          continue;
+        }
+
+        const min = Math.min(filledGain, emptyGain);
+        const max = Math.max(filledGain, emptyGain);
+        if (min > bestMin || (min === bestMin && max > bestMax)) {
+          bestMin = min;
+          bestMax = max;
+          best = { cell, value: filledGain >= emptyGain ? 1 : 0 };
+        }
+      }
+
+      if (!progressed && best) return best;
+    }
+  };
+
+  let firstSolution: SolvedGrid | null = null;
+
+  const solved = (grid: SolvedGrid, solvedBy: SolvedBy, uniqueness: SolveUniqueness) =>
+    ({
       type: 'solved',
-      grid: humanisticResult.grid as SolvedGrid,
-      count: humanisticCount,
-      phase: 'humanistic',
-      stats: makeStats(humanisticCount),
-      solvedBy: 'humanistic',
-    };
-    return;
-  }
+      grid,
+      solvedBy,
+      uniqueness,
+      phase: solvedBy,
+      count: passCount + assumptionCount,
+      stats: makeStats(),
+    }) as const;
 
-  // --- フェーズ2: バックトラック探索 ---
-  const grid: CellValue[][] = humanisticResult.grid.map((row) => [...row]);
-  const rowCandidates: CellValue[][][] = humanisticResult.rowPoss.map((poss, i) =>
-    filterPossibilitiesByFixed(poss, grid[i])
-  );
+  const progress = (phase: SolvedBy) =>
+    ({
+      type: 'progress',
+      grid: snapshot(),
+      count: passCount + assumptionCount,
+      phase,
+      stats: makeStats(),
+    }) as const;
 
-  function* backtrack(currentGrid: CellValue[][], rowIdx: number): Generator<SolverEvent, boolean, void> {
-    if (rowIdx > maxDepth.value) {
-      maxDepth.value = rowIdx;
-    }
-
-    if (rowIdx === height) {
-      for (let j = 0; j < width; j++) {
-        const col = currentGrid.map((row) => row[j]);
-        if (!isValidLine(col, colHints[j])) {
-          return false;
-        }
-      }
-      const solved: SolvedGrid = currentGrid.map((row) => row.map((c) => (c === -1 ? 0 : c) as 0 | 1));
-      const count = humanisticCount + assumptionCount.value;
-      yield {
-        type: 'solved',
-        grid: solved,
-        count,
-        phase: 'backtrack',
-        stats: makeStats(count),
-        solvedBy: 'backtrack',
-      };
-      return true;
-    }
-
-    // 候補が1つしかない行は確定済みなので、仮定として数えない。
-    const isAssumption = rowCandidates[rowIdx].length > 1;
-
-    for (const candidate of rowCandidates[rowIdx]) {
-      const newGrid = currentGrid.map((row) => [...row]);
-      newGrid[rowIdx] = [...candidate];
-
-      let valid = true;
-      for (let j = 0; j < width; j++) {
-        const colSoFar = newGrid.slice(0, rowIdx + 1).map((row) => row[j]);
-        if (!isValidSoFarLine(colSoFar, colHints[j])) {
-          valid = false;
-          break;
-        }
-      }
-      if (!valid) continue;
-
-      if (isAssumption) assumptionCount.value++;
-
-      const result = yield* backtrack(newGrid, rowIdx + 1);
-      if (result) return true;
-
-      if (isAssumption && progressInterval > 0 && assumptionCount.value % progressInterval === 0) {
-        const count = humanisticCount + assumptionCount.value;
+  try {
+    // --- フェーズ1: 論理推論 ---
+    while (dirtyRows.size > 0 || dirtyCols.size > 0) {
+      const before = trail.length;
+      passCount++;
+      const target = runPass();
+      if (target) {
         yield {
-          type: 'progress',
-          grid: newGrid,
-          count,
+          type: 'contradiction',
+          message: `${target.type === 'row' ? '行' : '列'}${target.index + 1}で矛盾`,
+          target,
+          grid: snapshot(),
+          count: passCount,
+          phase: 'humanistic',
+          stats: makeStats(),
+        };
+        return;
+      }
+      if (trail.length > before) yield progress('humanistic');
+    }
+
+    // 論理だけで全マスが決まれば、ほかの解はない。
+    if (trail.length === cells.length) {
+      yield solved(snapshot() as SolvedGrid, 'humanistic', 'unique');
+      return;
+    }
+
+    // --- フェーズ2: 試し置きと分岐 ---
+    const branches: Branch[] = [];
+
+    for (;;) {
+      const probing = probe(branches.length);
+      let step = probing.next();
+      while (!step.done) {
+        if (!firstSolution) yield progress('backtrack');
+        step = probing.next();
+      }
+      const result = step.value;
+
+      if (typeof result === 'object') {
+        // 試し置きで両方とも矛盾しないと分かっているので、失敗しない。
+        const { cell, value } = result;
+        branches.push({ trailLength: trail.length, cell, alternative: value === 1 ? 0 : 1 });
+        assume(cell, value, branches.length);
+        if (!firstSolution) yield progress('backtrack');
+        continue;
+      }
+
+      if (result === 'filled') {
+        if (firstSolution) {
+          yield solved(firstSolution, 'backtrack', 'multiple');
+          return;
+        }
+        firstSolution = snapshot() as SolvedGrid;
+        yield {
+          type: 'found',
+          grid: firstSolution,
+          solvedBy: 'backtrack',
           phase: 'backtrack',
-          stats: makeStats(count),
+          count: passCount + assumptionCount,
+          stats: makeStats(),
         };
       }
+
+      // まだ試していない側が残る、最も新しい分岐点まで戻る。
+      while (branches.length > 0 && branches[branches.length - 1].alternative === null) {
+        branches.pop();
+      }
+      const branch = branches.at(-1);
+      if (!branch || branch.alternative === null) {
+        if (firstSolution) {
+          yield solved(firstSolution, 'backtrack', 'unique');
+        } else {
+          yield {
+            type: 'unsolvable',
+            count: passCount + assumptionCount,
+            phase: 'backtrack',
+            stats: makeStats(),
+          };
+        }
+        return;
+      }
+      undoTo(branch.trailLength);
+      assume(branch.cell, branch.alternative, branches.length);
+      branch.alternative = null;
+      if (!firstSolution) yield progress('backtrack');
     }
-
-    return false;
-  }
-
-  let found = false;
-  for (const event of backtrack(grid, 0)) {
-    yield event;
-    if (event.type === 'solved') {
-      found = true;
-      break;
+  } catch (error) {
+    if (!(error instanceof TimeLimitError)) throw error;
+    if (firstSolution) {
+      yield solved(firstSolution, 'backtrack', 'unknown');
+    } else {
+      yield {
+        type: 'timeout',
+        count: passCount + assumptionCount,
+        phase: 'backtrack',
+        stats: makeStats(),
+      };
     }
-  }
-
-  if (!found) {
-    const count = humanisticCount + assumptionCount.value;
-    yield {
-      type: 'unsolvable',
-      count,
-      phase: 'backtrack',
-      stats: makeStats(count),
-    };
   }
 }
