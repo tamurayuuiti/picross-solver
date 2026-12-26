@@ -4,8 +4,9 @@
 // エントリーポイント。
 //
 // 設計変更（ヒント主導）:
-// - rowHints / colHints (HintLines) を唯一の真の状態（Single Source of Truth）
-//   として保持します。
+// - ヒントのテキスト（rowText / colText）を唯一の真の状態（Single Source of
+//   Truth）として保持し、rowHints / colHints (HintLines) はそこから算出します。
+//   入力途中の不正な文字も失われず、検証エラーとして扱えます。
 // - 盤面サイズ（rows / cols）は独立したStateを持たず、HintLinesのlengthから
 //   自動的に算出されます。
 // - サイズ入力UIを撤廃し、代わりに「初期サイズテンプレート」機能を追加しました。
@@ -19,26 +20,34 @@
 // ============================================================================
 
 import { useMemo, useState } from 'react';
-import type { Grid, HintLines, SolvedGrid } from '@/types';
+import type { Grid, SolvedGrid } from '@/types';
 import { HintEditor } from '@/components/HintEditor';
 import { SolverPanel } from '@/components/SolverPanel';
 import { BoardPreview } from '@/components/BoardPreview';
 import { PRESETS } from '@/presets';
-import { validateHints } from '@/validation/hintValidation';
+import {
+  parseHintText,
+  replaceHintTextLine,
+  serializeHintLines,
+  validateHints,
+} from '@/validation/hintValidation';
 import { useErrorFocus } from '@/hooks/useErrorFocus';
 import { Button, Card, SectionHeading } from '@/components/ui';
 
 const DEFAULT_ROWS = 5;
 const DEFAULT_COLS = 5;
 
-function createEmptyHintLines(length: number): HintLines {
-  return Array.from({ length }, () => []);
+function createEmptyHintText(length: number): string {
+  return serializeHintLines(Array.from({ length }, () => []));
 }
 
 export default function App() {
-  const [rowHints, setRowHints] = useState<HintLines>(() => createEmptyHintLines(DEFAULT_ROWS));
-  const [colHints, setColHints] = useState<HintLines>(() => createEmptyHintLines(DEFAULT_COLS));
+  const [rowText, setRowText] = useState(() => createEmptyHintText(DEFAULT_ROWS));
+  const [colText, setColText] = useState(() => createEmptyHintText(DEFAULT_COLS));
   const [currentGrid, setCurrentGrid] = useState<Grid | SolvedGrid | null>(null);
+
+  const rowHints = useMemo(() => parseHintText(rowText), [rowText]);
+  const colHints = useMemo(() => parseHintText(colText), [colText]);
 
   // ヒント主導設計: ヒントの行数がそのまま盤面サイズになる
   const rows = rowHints.length;
@@ -47,20 +56,20 @@ export default function App() {
   const { focus, requestFocus } = useErrorFocus();
 
   const validation = useMemo(
-    () => validateHints(rowHints, colHints),
-    [rowHints, colHints]
+    () => validateHints(rowText, colText),
+    [rowText, colText]
   );
 
   const handleApplyPreset = (presetId: string) => {
     const preset = PRESETS.find((p) => p.id === presetId);
     if (!preset) return;
-    setRowHints(preset.rowHints.map((line) => [...line]));
-    setColHints(preset.colHints.map((line) => [...line]));
+    setRowText(serializeHintLines(preset.rowHints));
+    setColText(serializeHintLines(preset.colHints));
   };
 
   const handleApplyTemplate = (size: number) => {
-    setRowHints(createEmptyHintLines(size));
-    setColHints(createEmptyHintLines(size));
+    setRowText(createEmptyHintText(size));
+    setColText(createEmptyHintText(size));
   };
 
   return (
@@ -109,18 +118,18 @@ export default function App() {
               <div className="flex flex-wrap gap-4">
                 <HintEditor
                   title="行ヒント"
-                  lines={rowHints}
+                  text={rowText}
                   orientation="row"
-                  onChange={setRowHints}
+                  onChange={setRowText}
                   cellErrors={validation.rowCellErrors}
                   lineErrors={validation.lineErrors}
                   onRequestFocus={(target) => requestFocus(target, 'validation')}
                 />
                 <HintEditor
                   title="列ヒント"
-                  lines={colHints}
+                  text={colText}
                   orientation="col"
-                  onChange={setColHints}
+                  onChange={setColText}
                   cellErrors={validation.colCellErrors}
                   lineErrors={validation.lineErrors}
                   onRequestFocus={(target) => requestFocus(target, 'validation')}
@@ -139,8 +148,10 @@ export default function App() {
           <SolverPanel
             rowHints={rowHints}
             colHints={colHints}
-            onRowHintsChange={setRowHints}
-            onColHintsChange={setColHints}
+            rowText={rowText}
+            colText={colText}
+            onRowHintEdit={(index, line) => setRowText((text) => replaceHintTextLine(text, index, line))}
+            onColHintEdit={(index, line) => setColText((text) => replaceHintTextLine(text, index, line))}
             onGridChange={setCurrentGrid}
             validation={validation}
             focus={focus}

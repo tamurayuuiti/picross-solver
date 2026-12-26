@@ -22,24 +22,35 @@ import type {
 // セル単位の検証（ヒント値エラー）
 // ----------------------------------------------------------------------------
 
-export function validateHintLines(lines: HintLines): readonly HintCellError[] {
-  const errors: HintCellError[] = [];
-  lines.forEach((line, lineIndex) => {
-    line.forEach((value, posInLine) => {
-      const kind = classifyNumericError(value);
-      if (kind) {
-        errors.push({ lineIndex, posInLine, kind, rawToken: String(value) });
-      }
-    });
-  });
-  return errors;
+function tokenize(rawLine: string): string[] {
+  return rawLine
+    .trim()
+    .split(/[\s,]+/)
+    .filter((token) => token !== '');
 }
 
-function classifyNumericError(value: number): HintCellErrorKind | null {
-  if (!Number.isFinite(value)) return 'not-a-number';
-  if (!Number.isInteger(value)) return 'not-integer';
-  if (value <= 0) return 'non-positive';
-  return null;
+/**
+ * ヒントのテキストを1行ずつ数値の配列にする。不正なトークンは含めない
+ * （"3a" を 3 と読み替えない）。不正なトークンは validateRawHintText が報告する。
+ */
+export function parseHintText(text: string): HintLines {
+  return text.split('\n').map((rawLine) =>
+    tokenize(rawLine)
+      .filter((token) => classifyTokenError(token) === null)
+      .map(Number)
+  );
+}
+
+export function serializeHintLines(lines: HintLines): string {
+  return lines.map((line) => line.join(' ')).join('\n');
+}
+
+/** テキストの lineIndex 行目だけを置き換える。 */
+export function replaceHintTextLine(text: string, lineIndex: number, newLine: string): string {
+  return text
+    .split('\n')
+    .map((line, i) => (i === lineIndex ? newLine : line))
+    .join('\n');
 }
 
 export function validateRawHintText(rawText: string): readonly HintCellError[] {
@@ -47,12 +58,7 @@ export function validateRawHintText(rawText: string): readonly HintCellError[] {
   const rawLines = rawText.split('\n');
 
   rawLines.forEach((rawLine, lineIndex) => {
-    const tokens = rawLine
-      .trim()
-      .split(/[\s,]+/)
-      .filter((token) => token !== '');
-
-    tokens.forEach((token, posInLine) => {
+    tokenize(rawLine).forEach((token, posInLine) => {
       const kind = classifyTokenError(token);
       if (kind) {
         errors.push({ lineIndex, posInLine, kind, rawToken: token });
@@ -84,8 +90,6 @@ export function validateLineSum(
 
   lines.forEach((line, index) => {
     if (line.length === 0) return;
-    const hasInvalidValue = line.some((v) => !Number.isInteger(v) || v <= 0);
-    if (hasInvalidValue) return;
 
     const requiredLength = line.reduce((sum, v) => sum + v, 0) + (line.length - 1);
     if (requiredLength > axisLength) {
@@ -109,17 +113,19 @@ export function validateLineSum(
 // ----------------------------------------------------------------------------
 
 export function validateHints(
-  rowHints: HintLines,
-  colHints: HintLines
+  rowText: string,
+  colText: string
 ): HintValidationResult & {
   readonly rowCellErrors: readonly HintCellError[];
   readonly colCellErrors: readonly HintCellError[];
 } {
+  const rowHints = parseHintText(rowText);
+  const colHints = parseHintText(colText);
   const rows = rowHints.length;
   const cols = colHints.length;
 
-  const rowCellErrors = validateHintLines(rowHints);
-  const colCellErrors = validateHintLines(colHints);
+  const rowCellErrors = validateRawHintText(rowText);
+  const colCellErrors = validateRawHintText(colText);
 
   const lineErrors = [
     ...validateLineSum(rowHints, cols, 'row'),

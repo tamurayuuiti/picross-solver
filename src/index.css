@@ -1,15 +1,10 @@
 @import "tailwindcss";
 
-* {
-  box-sizing: border-box;
-}
-
-html,
-body,
-#root {
-  min-height: 100vh;
-}
-
-body {
-  margin: 0;
+/* 必ず @layer の中に書く。外に書くと Tailwind のクラスより優先されてしまう。 */
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100vh;
+  }
 }

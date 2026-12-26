@@ -31,10 +31,10 @@ import type {
   SolvedBy,
   SolvedGrid,
   SolverStats,
-} from '../types';
+} from '@/types';
 import { useSolver } from '@/hooks/useSolver';
 import { PicrossBoard } from './PicrossBoard';
-import { Alert, Badge, Button, Card, DisclosureHeader, StatusDot } from '@/components/ui';
+import { Alert, Badge, Button, Card, DisclosureHeader, StatusDot } from './ui';
 
 interface HintValidationWithCellSplit extends HintValidationResult {
   readonly rowCellErrors: readonly HintCellError[];
@@ -44,8 +44,10 @@ interface HintValidationWithCellSplit extends HintValidationResult {
 interface SolverPanelProps {
   readonly rowHints: HintLines;
   readonly colHints: HintLines;
-  readonly onRowHintsChange: (lines: HintLines) => void;
-  readonly onColHintsChange: (lines: HintLines) => void;
+  readonly rowText: string;
+  readonly colText: string;
+  readonly onRowHintEdit: (index: number, text: string) => void;
+  readonly onColHintEdit: (index: number, text: string) => void;
   readonly onGridChange?: (grid: Grid | SolvedGrid | null) => void;
   readonly validation: HintValidationWithCellSplit;
   readonly focus?: HintErrorFocus | null;
@@ -66,6 +68,8 @@ function statusLabel(status: string): string {
       return 'ヒントに矛盾';
     case 'invalid-hints':
       return 'ヒントが不正';
+    case 'failed':
+      return '解析できませんでした';
     default:
       return status;
   }
@@ -80,6 +84,7 @@ function statusDotTone(status: string): 'success' | 'progress' | 'danger' | 'neu
     case 'unsolvable':
     case 'contradiction':
     case 'invalid-hints':
+    case 'failed':
       return 'danger';
     default:
       return 'neutral';
@@ -371,14 +376,23 @@ function ReplayPanel({
 export function SolverPanel({
   rowHints,
   colHints,
-  onRowHintsChange,
-  onColHintsChange,
+  rowText,
+  colText,
+  onRowHintEdit,
+  onColHintEdit,
   onGridChange,
   validation,
   focus,
   onRequestFocus,
 }: SolverPanelProps) {
   const { status, grid, message, target, count, stats, solvedBy, frames, solve, reset } = useSolver();
+
+  // ヒントが変わったら、前のヒントに対する解答を残さない。
+  const [prevHints, setPrevHints] = useState({ rowHints, colHints });
+  if (rowHints !== prevHints.rowHints || colHints !== prevHints.colHints) {
+    setPrevHints({ rowHints, colHints });
+    reset();
+  }
 
   const [replayOpen, setReplayOpen] = useState(false);
   const [replayIndex, setReplayIndex] = useState(0);
@@ -472,7 +486,7 @@ export function SolverPanel({
           onRequestFocus={onRequestFocus}
         />
       )}
-      {status === 'invalid-hints' && message && (
+      {(status === 'invalid-hints' || status === 'failed') && message && (
         <ContradictionAlert message={message} source="solver-contradiction" />
       )}
       {status === 'unsolvable' && (
@@ -486,8 +500,10 @@ export function SolverPanel({
         rowHints={rowHints}
         colHints={colHints}
         grid={displayGrid}
-        onRowHintsChange={onRowHintsChange}
-        onColHintsChange={onColHintsChange}
+        rowText={rowText}
+        colText={colText}
+        onRowHintEdit={onRowHintEdit}
+        onColHintEdit={onColHintEdit}
         rowCellErrors={validation.rowCellErrors}
         colCellErrors={validation.colCellErrors}
         lineErrors={validation.lineErrors}

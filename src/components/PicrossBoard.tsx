@@ -37,8 +37,8 @@ import type {
   HintLineFocusTarget,
   HintLines,
   SolvedGrid,
-} from '../types';
-import { findLineError } from '../validation/hintValidation';
+} from '@/types';
+import { findLineError } from '@/validation/hintValidation';
 
 // ----------------------------------------------------------------------------
 // グリッド寸法・罫線太さ・罫線色の基準値
@@ -131,10 +131,12 @@ interface PicrossBoardProps {
   readonly colHints: HintLines;
   /** ソルバー出力の盤面。未指定/サイズ不一致時は空盤面を表示する。 */
   readonly grid?: Grid | SolvedGrid | null;
-  /** 行ヒントを盤面側で直接編集した結果を親に伝える */
-  readonly onRowHintsChange: (lines: HintLines) => void;
-  /** 列ヒントを盤面側で直接編集した結果を親に伝える */
-  readonly onColHintsChange: (lines: HintLines) => void;
+  /** 行/列ヒントのテキスト。盤面側での編集の初期値に使う（不正な文字も保持する）。 */
+  readonly rowText: string;
+  readonly colText: string;
+  /** 盤面側で編集した1行/1列分のテキストを親に伝える */
+  readonly onRowHintEdit: (index: number, text: string) => void;
+  readonly onColHintEdit: (index: number, text: string) => void;
   /** 行ヒントのセル単位エラー（App.tsxのvalidateHintsから配布）。該当行ユニットの強調表示に使う。 */
   readonly rowCellErrors?: readonly HintCellError[];
   /** 列ヒントのセル単位エラー。 */
@@ -179,32 +181,6 @@ function cellErrorSummary(cellErrors: readonly HintCellError[], lineIndex: numbe
     }
   });
   return [...new Set(labels)].join(' / ');
-}
-
-/**
- * 1行/1列分のテキスト（例: "3 1 2"）を解析し、正の整数のみを HintLines の
- * 1ラインとして取り出す。HintEditor.parseHintText と同じトークン解釈
- * ルール（空白・カンマ区切り、数字以外や0以下は除外）に統一する。
- * これにより、テキストボックス側とヒントセル側で「同じ文字列を入力したら
- * 同じ結果になる」という一貫性が保たれる。
- */
-function parseLineText(rawLine: string): number[] {
-  return rawLine
-    .trim()
-    .split(/[\s,]+/)
-    .filter((token) => token !== '')
-    .map((token) => Number.parseInt(token, 10))
-    .filter((n) => Number.isFinite(n) && n > 0);
-}
-
-/** 1行/1列分のヒント配列を、編集テキスト表示用の文字列に変換する。 */
-function serializeLine(line: readonly number[]): string {
-  return line.join(' ');
-}
-
-/** lines のうち lineIndex 番目だけを newLine に置き換えた新しい HintLines を返す。 */
-function replaceLine(lines: HintLines, lineIndex: number, newLine: number[]): HintLines {
-  return lines.map((line, i) => (i === lineIndex ? newLine : line));
 }
 
 // ----------------------------------------------------------------------------
@@ -391,7 +367,7 @@ function HintEditPopover({
  *   として "3 1 2" 形式を編集できる。行・列どちらでも同じ見た目・同じ
  *   操作感になるよう統一した（列ヒントだけ縦長の窮屈な入力になる、と
  *   いった不統一さがなくなる）。
- * - Enterキー・外側クリックで確定し、パース結果を親（onChange）に伝えて
+ * - Enterキー・外側クリックで確定し、入力テキストを親（onChange）に伝えて
  *   ポップオーバーを閉じる。Escapeキーで編集前の内容を破棄してキャンセル
  *   できる。
  *
@@ -406,6 +382,7 @@ function HintEditPopover({
 function HintLineUnit({
   orientation,
   line,
+  text,
   maxLen,
   outerStyle,
   hasError,
@@ -416,6 +393,8 @@ function HintLineUnit({
 }: {
   orientation: 'row' | 'col';
   line: readonly number[];
+  /** 編集の初期値にする、この行/列の入力テキスト。 */
+  text: string;
   maxLen: number;
   outerStyle: CSSProperties;
   hasError: boolean;
@@ -428,15 +407,15 @@ function HintLineUnit({
    * 再クリックでも再生し直す」要件をここで満たす。
    */
   focusRequestId: number | null;
-  onChange: (newLine: number[]) => void;
+  onChange: (newText: string) => void;
   unitRef?: (el: HTMLDivElement | null) => void;
 }) {
   const [editing, setEditing] = useState(false);
 
   const startEditing = () => setEditing(true);
 
-  const commit = (text: string) => {
-    onChange(parseLineText(text));
+  const commit = (newText: string) => {
+    onChange(newText);
     setEditing(false);
   };
 
@@ -496,7 +475,7 @@ function HintLineUnit({
       {editing && (
         <HintEditPopover
           orientation={orientation}
-          initialText={serializeLine(line)}
+          initialText={text}
           onCommit={commit}
           onCancel={cancel}
         />
@@ -517,7 +496,8 @@ function ColHints({
   colHints,
   maxLen,
   cols,
-  onChange,
+  texts,
+  onEdit,
   cellErrors = [],
   lineErrors = [],
   focus,
@@ -526,7 +506,8 @@ function ColHints({
   colHints: HintLines;
   maxLen: number;
   cols: number;
-  onChange: (lines: HintLines) => void;
+  texts: readonly string[];
+  onEdit: (index: number, text: string) => void;
   cellErrors?: readonly HintCellError[];
   lineErrors?: readonly HintLineError[];
   focus?: HintErrorFocus | null;
@@ -567,12 +548,13 @@ function ColHints({
             key={lineIndex}
             orientation="col"
             line={line}
+            text={texts[lineIndex]}
             maxLen={maxLen}
             outerStyle={outerStyle}
             hasError={hasError}
             errorTitle={errorTitle}
             focusRequestId={focusRequestId}
-            onChange={(newLine) => onChange(replaceLine(colHints, lineIndex, newLine))}
+            onChange={(newText) => onEdit(lineIndex, newText)}
             unitRef={(el) => {
               if (!unitRefs) return;
               const key = `col-${lineIndex}`;
@@ -597,7 +579,8 @@ function RowHints({
   rowHints,
   maxLen,
   rows,
-  onChange,
+  texts,
+  onEdit,
   cellErrors = [],
   lineErrors = [],
   focus,
@@ -606,7 +589,8 @@ function RowHints({
   rowHints: HintLines;
   maxLen: number;
   rows: number;
-  onChange: (lines: HintLines) => void;
+  texts: readonly string[];
+  onEdit: (index: number, text: string) => void;
   cellErrors?: readonly HintCellError[];
   lineErrors?: readonly HintLineError[];
   focus?: HintErrorFocus | null;
@@ -643,12 +627,13 @@ function RowHints({
             key={lineIndex}
             orientation="row"
             line={line}
+            text={texts[lineIndex]}
             maxLen={maxLen}
             outerStyle={outerStyle}
             hasError={hasError}
             errorTitle={errorTitle}
             focusRequestId={focusRequestId}
-            onChange={(newLine) => onChange(replaceLine(rowHints, lineIndex, newLine))}
+            onChange={(newText) => onEdit(lineIndex, newText)}
             unitRef={(el) => {
               if (!unitRefs) return;
               const key = `row-${lineIndex}`;
@@ -705,8 +690,10 @@ export function PicrossBoard({
   rowHints,
   colHints,
   grid,
-  onRowHintsChange,
-  onColHintsChange,
+  rowText,
+  colText,
+  onRowHintEdit,
+  onColHintEdit,
   rowCellErrors,
   colCellErrors,
   lineErrors,
@@ -746,7 +733,8 @@ export function PicrossBoard({
           colHints={colHints}
           maxLen={colMaxLen}
           cols={cols}
-          onChange={onColHintsChange}
+          texts={colText.split('\n')}
+          onEdit={onColHintEdit}
           cellErrors={colCellErrors}
           lineErrors={lineErrors}
           focus={focus}
@@ -756,7 +744,8 @@ export function PicrossBoard({
           rowHints={rowHints}
           maxLen={rowMaxLen}
           rows={rows}
-          onChange={onRowHintsChange}
+          texts={rowText.split('\n')}
+          onEdit={onRowHintEdit}
           cellErrors={rowCellErrors}
           lineErrors={lineErrors}
           focus={focus}

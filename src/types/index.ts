@@ -101,7 +101,8 @@ export type SolverStatus =
   | 'solved'
   | 'unsolvable'
   | 'contradiction'
-  | 'invalid-hints';
+  | 'invalid-hints'
+  | 'failed';
 
 export interface UseSolverState {
   readonly status: SolverStatus;
