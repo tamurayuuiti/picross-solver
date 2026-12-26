@@ -37,7 +37,7 @@ import type {
   SolverEvent,
   UseSolverResult,
   UseSolverState,
-} from '@/types/index';
+} from '@/types';
 
 const INITIAL_STATE: UseSolverState = {
   status: 'idle',
@@ -97,61 +97,71 @@ export function useSolver(): UseSolverResult {
     let lastGrid: Grid | SolvedGrid | null = null;
     const collectedFrames: ReplayFrame[] = [];
 
-    for (const event of solvePicross(hints)) {
-      const frame = toReplayFrame(event);
-      if (frame) collectedFrames.push(frame);
+    try {
+      for (const event of solvePicross(hints)) {
+        const frame = toReplayFrame(event);
+        if (frame) collectedFrames.push(frame);
 
-      switch (event.type) {
-        case 'progress': {
-          lastGrid = event.grid;
-          break;
-        }
-        case 'solved': {
-          setState({
-            status: 'solved',
-            grid: event.grid,
-            count: event.count,
-            stats: event.stats,
-            solvedBy: event.solvedBy,
-            frames: downsampleFrames(collectedFrames, MAX_REPLAY_FRAMES),
-          });
-          return;
-        }
-        case 'contradiction': {
-          setState({
-            status: 'contradiction',
-            grid: event.grid ?? lastGrid,
-            message: event.message,
-            target: event.target,
-            count: event.count,
-            stats: event.stats,
-            frames: downsampleFrames(collectedFrames, MAX_REPLAY_FRAMES),
-          });
-          return;
-        }
-        case 'unsolvable': {
-          setState({
-            status: 'unsolvable',
-            grid: lastGrid,
-            count: event.count,
-            stats: event.stats,
-            frames: downsampleFrames(collectedFrames, MAX_REPLAY_FRAMES),
-          });
-          return;
-        }
-        case 'invalid-hints': {
-          // 現状の solvePicross は emit しないが、将来の防御的チェック追加に
-          // 対応できるよう型としては受けておく。
-          setState({
-            status: 'invalid-hints',
-            grid: null,
-            message: event.errors.join(' / '),
-            count: 0,
-            frames: [],
-          });
-          return;
+        switch (event.type) {
+          case 'progress': {
+            lastGrid = event.grid;
+            break;
+          }
+          case 'solved': {
+            setState({
+              status: 'solved',
+              grid: event.grid,
+              count: event.count,
+              stats: event.stats,
+              solvedBy: event.solvedBy,
+              frames: downsampleFrames(collectedFrames, MAX_REPLAY_FRAMES),
+            });
+            return;
+          }
+          case 'contradiction': {
+            setState({
+              status: 'contradiction',
+              grid: event.grid ?? lastGrid,
+              message: event.message,
+              target: event.target,
+              count: event.count,
+              stats: event.stats,
+              frames: downsampleFrames(collectedFrames, MAX_REPLAY_FRAMES),
+            });
+            return;
+          }
+          case 'unsolvable': {
+            setState({
+              status: 'unsolvable',
+              grid: lastGrid,
+              count: event.count,
+              stats: event.stats,
+              frames: downsampleFrames(collectedFrames, MAX_REPLAY_FRAMES),
+            });
+            return;
+          }
+          case 'invalid-hints': {
+            setState({
+              status: 'invalid-hints',
+              grid: null,
+              message: event.errors.join(' / '),
+              count: 0,
+              frames: [],
+            });
+            return;
+          }
         }
       }
+    } catch (error) {
+      // 候補の数が多すぎると、列挙の途中で RangeError になる。
+      if (!(error instanceof RangeError)) throw error;
+      setState({
+        status: 'failed',
+        grid: null,
+        message: '候補の組み合わせが多すぎるため、この盤面は解析できません',
+        count: 0,
+        frames: [],
+      });
     }
   }, []);
 

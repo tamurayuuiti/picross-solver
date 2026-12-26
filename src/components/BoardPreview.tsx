@@ -44,7 +44,7 @@
 // ============================================================================
 
 import { useEffect, useRef } from 'react';
-import type { CellValue, Grid, SolvedGrid } from '../types';
+import type { CellValue, Grid, SolvedGrid } from '@/types';
 
 /** プレビュー全体の最大表示サイズ（px）。これを超えないようにセルサイズを逆算する。 */
 const PREVIEW_MAX_PX = 240;

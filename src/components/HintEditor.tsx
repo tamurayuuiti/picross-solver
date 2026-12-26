@@ -27,15 +27,10 @@
 //   これにより、テキスト側のエラークリックも、SolverPanel側の矛盾アラート
 //   のクリックも、最終的に同じ仕組みで同じように振る舞う。
 //
-// 単一の状態管理方針（変更なし）:
-// - 真の状態（lines: HintLines）は親（App.tsx）が保持し、ここでは props
-//   としてのみ受け取る。テキスト入力欄の文字列は lines の「表示用バッファ」
-//   であり、別Stateとして扱わない。
-// - テキスト側の編集は parseHintText で lines に変換し、親へ伝える。
-// - 盤面側（PicrossBoard の HintLineUnit）でのグリッド編集により lines が
-//   変化した場合も、親から渡された lines が自分のテキスト由来の lines と
-//   一致しないときはテキスト表示をその lines に再同期する。これにより、
-//   テキスト⇔盤面の双方向同期が成立する（状態は App.tsx の単一ソースのまま）。
+// 単一の状態管理方針:
+// - 真の状態（ヒントのテキスト）は親（App.tsx）が保持し、ここでは props として
+//   受け取って編集結果を返すだけにする。盤面側での編集も同じテキストを
+//   書き換えるため、テキスト⇔盤面は常に一致する。
 //
 // デザイン改修メモ（ロジック・状態管理は無変更）:
 // - エラー件数バッジを ui.tsx の Badge（danger tone）に統一。盤面側
@@ -44,16 +39,17 @@
 //   （slate-200の通常枠、エラー時はred-200+red-50背景）。
 // ============================================================================
 
-import { useRef, useState } from 'react';
-import type { HintCellError, HintLineError, HintLineFocusTarget, HintLines } from '@/types';
-import { findLineError, validateRawHintText } from '@/validation/hintValidation';
-import { Badge } from '@/components/ui';
+import { useRef } from 'react';
+import type { ClipboardEvent } from 'react';
+import type { HintCellError, HintLineError, HintLineFocusTarget } from '@/types';
+import { findLineError } from '@/validation/hintValidation';
+import { Badge } from './ui';
 
 interface HintEditorProps {
   readonly title: string;
-  readonly lines: HintLines;
+  readonly text: string;
   readonly orientation: 'row' | 'col';
-  readonly onChange: (lines: HintLines) => void;
+  readonly onChange: (text: string) => void;
   /** このヒント（行ヒント or 列ヒント）に属するセル単位エラー。App.tsxのvalidateHintsから配布される。 */
   readonly cellErrors?: readonly HintCellError[];
   /** 行/列単位エラー（総和オーバー等）。row/col両方を含むため、自分のorientationに合致するものだけを使う。 */
@@ -68,30 +64,6 @@ interface HintEditorProps {
 
 /** 行番号オーバーレイとtextareaで共有する行高（px）。フォントサイズと合わせて固定する。 */
 const LINE_HEIGHT_PX = 20;
-
-function parseHintText(text: string): HintLines {
-  return text.split('\n').map((rawLine) =>
-    rawLine
-      .trim()
-      .split(/[\s,]+/)
-      .filter((token) => token !== '')
-      .map((token) => Number.parseInt(token, 10))
-      .filter((n) => Number.isFinite(n) && n > 0)
-  );
-}
-
-function serializeHintLines(lines: HintLines): string {
-  return lines.map((line) => line.join(' ')).join('\n');
-}
-
-function linesEqual(a: HintLines, b: HintLines): boolean {
-  if (a.length !== b.length) return false;
-  return a.every((line, i) => {
-    const other = b[i];
-    if (!other || line.length !== other.length) return false;
-    return line.every((v, j) => v === other[j]);
-  });
-}
 
 function cellErrorLabel(kind: HintCellError['kind']): string {
   switch (kind) {
@@ -113,30 +85,35 @@ function lineLabel(orientation: 'row' | 'col', lineIndex: number): string {
 
 export function HintEditor({
   title,
-  lines,
+  text,
   orientation,
   onChange,
   cellErrors = [],
   lineErrors = [],
   onRequestFocus,
 }: HintEditorProps) {
-  const [text, setText] = useState(() => serializeHintLines(lines));
-  const [prevLines, setPrevLines] = useState(lines);
-
-  if (lines !== prevLines) {
-    setPrevLines(lines);
-
-    if (!linesEqual(parseHintText(text), lines)) {
-      setText(serializeHintLines(lines));
-    }
-  }
-
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const lineNumberRef = useRef<HTMLDivElement>(null);
 
-  const handleTextChange = (value: string) => {
-    setText(value);
-    onChange(parseHintText(value));
+  // 末尾の改行は「空のヒントが1行ある」ことを意味するため、行の終わりとして
+  // 改行が付いたテキストを末尾に貼り付けると、空の行が1つ増えてしまう。
+  // 貼り付け時に改行を1つ取り除き、コピー時には1つ足すことで、末尾に空の行が
+  // あるヒントもコピーして貼り付ければ元どおりになる。
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const pasted = e.clipboardData.getData('text/plain');
+    const pastesAtEnd = e.currentTarget.selectionEnd === text.length;
+    if (!pastesAtEnd || !/[^\r\n]\s*\n$/.test(pasted)) return;
+    // 通常の貼り付けが終わった直後に、末尾の改行だけを消す。値を直接
+    // 書き換えると、元に戻す操作（Ctrl+Z）の履歴が失われる。
+    window.setTimeout(() => document.execCommand('delete'), 0);
+  };
+
+  const handleCopy = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const { selectionStart, selectionEnd } = e.currentTarget;
+    const selected = text.slice(selectionStart, selectionEnd);
+    if (selectionEnd !== text.length || !selected.endsWith('\n')) return;
+    e.preventDefault();
+    e.clipboardData.setData('text/plain', `${selected}\n`);
   };
 
   // textareaのスクロールに行番号オーバーレイを追従させる（縦スクロール同期）。
@@ -147,18 +124,13 @@ export function HintEditor({
   };
 
   // ----------------------------------------------------------------------------
-  // エラー集約: 「数字以外・小数・負数」（生テキストの再検証、parseHintTextが
-  // 黙って捨てたトークンを検出するため text を直接走査）と、
-  // 「ヒント総和オーバー」（props経由、行/列単位）の2系統をまとめ、
-  // 行番号ごとに表示する。1つのtextareaで複数行を編集する構造上、
-  // セル単位のピンポイント強調はできないため、「どの行に何の問題があるか」
-  // を一覧として示す方式を取る（過剰な赤塗りを避けつつ、原因の特定を助ける）。
+  // エラー集約: 形式エラー（数字以外・小数・0以下）と「ヒント総和オーバー」の
+  // 2系統をまとめ、行番号ごとに表示する。1つのtextareaで複数行を編集する
+  // 構造上、セル単位のピンポイント強調はできないため、「どの行に何の問題が
+  // あるか」を一覧として示す方式を取る。
   // ----------------------------------------------------------------------------
-  const rawTextErrors = validateRawHintText(text);
-  const allCellErrors = [...cellErrors, ...rawTextErrors];
-
   const errorLineIndexes = new Set<number>();
-  allCellErrors.forEach((e) => errorLineIndexes.add(e.lineIndex));
+  cellErrors.forEach((e) => errorLineIndexes.add(e.lineIndex));
   lineErrors
     .filter((e) => e.type === orientation)
     .forEach((e) => errorLineIndexes.add(e.index));
@@ -231,7 +203,9 @@ export function HintEditor({
           }`}
           style={{ lineHeight: `${LINE_HEIGHT_PX}px` }}
           value={text}
-          onChange={(e) => handleTextChange(e.target.value)}
+          onChange={(e) => onChange(e.target.value)}
+          onPaste={handlePaste}
+          onCopy={handleCopy}
           onScroll={handleScrollSync}
           placeholder={orientation === 'row' ? '例: 3 1\n2\n1 1 2' : '例: 1\n2 3\n1 1 2'}
         />
@@ -242,7 +216,7 @@ export function HintEditor({
           {Array.from(errorLineIndexes)
             .sort((a, b) => a - b)
             .map((lineIndex) => {
-              const cellMessages = allCellErrors
+              const cellMessages = cellErrors
                 .filter((e) => e.lineIndex === lineIndex)
                 .map((e) => cellErrorLabel(e.kind));
               const lineErr = findLineError(lineErrors, orientation, lineIndex);

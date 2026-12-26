@@ -4,9 +4,8 @@
 //
 // 設計方針:
 // - window や DOM には一切触れない。入力はヒントのみ、出力は SolverEvent の列。
-// - ヒントの矛盾検証（合計値不一致・空ヒント等）はこの関数の責務外。
-//   呼び出し側（UIフックなど）が事前に検証し、検証済みのヒントだけを渡すこと。
-//   検証ロジックは別ファイル（例: validateHints.ts）に分離する想定。
+// - ヒントの形式と1行/1列ごとの長さは hintValidation.ts が事前に検証する。
+//   行と列の合計の不一致だけは、探索前にここで検出して invalid-hints を返す。
 // - 試行回数の上限判定・タイマー駆動・段階的yieldの間引きはUI/駆動層の責務。
 //   このファイルが持つのは「何手ごとにprogressイベントを出すか」という
 //   progressInterval オプションのみ。
@@ -27,7 +26,7 @@ import type {
   SolverStats,
   SolvePicrossOptions,
   PicrossSolverGenerator,
-} from '@/types/index';
+} from '@/types';
 
 const DEFAULT_PROGRESS_INTERVAL = 10;
 
@@ -145,11 +144,12 @@ type HumanisticResult = HumanisticOkResult | HumanisticErrorResult;
 
 // ----------------------------------------------------------------------------
 // ヒューマンスティック法（人間的な論理）で確定できるセルを埋める
+// 1巡ごとに、その時点の盤面を途中経過として yield する。
 // ----------------------------------------------------------------------------
-function applyHumanistic(
+function* applyHumanistic(
   rowHints: readonly LineHint[],
   colHints: readonly LineHint[]
-): HumanisticResult {
+): Generator<{ readonly grid: Grid; readonly count: number }, HumanisticResult, void> {
   const height = rowHints.length;
   const width = colHints.length;
   const grid: CellValue[][] = Array.from({ length: height }, () =>
@@ -202,6 +202,9 @@ function applyHumanistic(
       }
     }
 
+    // ここで消す。列の処理で付く印は、次の巡回で行を見直すために残す。
+    dirtyRows = dirtyRows.map(() => false);
+
     for (let j = 0; j < width; j++) {
       if (dirtyCols[j]) {
         const col = grid.map((row) => row[j]);
@@ -237,11 +240,17 @@ function applyHumanistic(
       }
     }
 
-    dirtyRows = dirtyRows.map(() => false);
     dirtyCols = dirtyCols.map(() => false);
+
+    if (changed) yield { grid: grid.map((row) => [...row]), count };
   }
 
   return { grid, rowPoss, colPoss, count };
+}
+
+/** 全ヒントの合計（塗るマスの総数）。 */
+function sumHints(lines: readonly LineHint[]): number {
+  return lines.reduce((total, line) => total + line.reduce((a, b) => a + b, 0), 0);
 }
 
 // ----------------------------------------------------------------------------
@@ -280,8 +289,33 @@ export function* solvePicross(
     elapsedMs: elapsedMs(),
   });
 
+  const rowTotal = sumHints(rowHints);
+  const colTotal = sumHints(colHints);
+  if (rowTotal !== colTotal) {
+    yield {
+      type: 'invalid-hints',
+      errors: [`行ヒントの合計（${rowTotal}）と列ヒントの合計（${colTotal}）が一致しません`],
+      errorTargets: [],
+    };
+    return;
+  }
+
   // --- フェーズ1: ヒューマンスティック法で埋められるだけ埋める ---
-  const humanisticResult = applyHumanistic(rowHints, colHints);
+  const humanistic = applyHumanistic(rowHints, colHints);
+  let step = humanistic.next();
+  while (!step.done) {
+    if (progressInterval > 0) {
+      yield {
+        type: 'progress',
+        grid: step.value.grid,
+        count: step.value.count,
+        phase: 'humanistic',
+        stats: makeStats(step.value.count),
+      };
+    }
+    step = humanistic.next();
+  }
+  const humanisticResult = step.value;
   if (humanisticResult.error) {
     const event: SolverEvent = {
       type: 'contradiction',
@@ -297,6 +331,19 @@ export function* solvePicross(
   }
 
   const humanisticCount = humanisticResult.count;
+
+  // 全マスが確定していれば、全候補がヒントを満たすことも確認済みなので探索は不要。
+  if (humanisticResult.grid.every((row) => row.every((cell) => cell !== -1))) {
+    yield {
+      type: 'solved',
+      grid: humanisticResult.grid as SolvedGrid,
+      count: humanisticCount,
+      phase: 'humanistic',
+      stats: makeStats(humanisticCount),
+      solvedBy: 'humanistic',
+    };
+    return;
+  }
 
   // --- フェーズ2: バックトラック探索 ---
   const grid: CellValue[][] = humanisticResult.grid.map((row) => [...row]);
@@ -324,10 +371,13 @@ export function* solvePicross(
         count,
         phase: 'backtrack',
         stats: makeStats(count),
-        solvedBy: assumptionCount.value === 0 ? 'humanistic' : 'backtrack',
+        solvedBy: 'backtrack',
       };
       return true;
     }
+
+    // 候補が1つしかない行は確定済みなので、仮定として数えない。
+    const isAssumption = rowCandidates[rowIdx].length > 1;
 
     for (const candidate of rowCandidates[rowIdx]) {
       const newGrid = currentGrid.map((row) => [...row]);
@@ -343,12 +393,12 @@ export function* solvePicross(
       }
       if (!valid) continue;
 
-      assumptionCount.value++;
+      if (isAssumption) assumptionCount.value++;
 
       const result = yield* backtrack(newGrid, rowIdx + 1);
       if (result) return true;
 
-      if (progressInterval > 0 && assumptionCount.value % progressInterval === 0) {
+      if (isAssumption && progressInterval > 0 && assumptionCount.value % progressInterval === 0) {
         const count = humanisticCount + assumptionCount.value;
         yield {
           type: 'progress',
