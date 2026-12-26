@@ -10,8 +10,8 @@
 
     "types": ["node"],
 
-    "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
     "moduleDetection": "force",
 
     "noEmit": true,

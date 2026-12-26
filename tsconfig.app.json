@@ -12,8 +12,8 @@
 
     "jsx": "react-jsx",
 
-    "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
     "moduleDetection": "force",
 
     "noEmit": true,
@@ -24,7 +24,6 @@
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
-    "erasableSyntaxOnly": true,
 
     "paths": {
       "@/*": ["./src/*"]
