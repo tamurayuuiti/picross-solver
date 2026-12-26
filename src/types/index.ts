@@ -45,21 +45,37 @@ export interface SolverProgressEvent extends SolverEventBase {
   readonly grid: Grid;
 }
 
+/** 解が1つ見つかった。このあと、ほかの解がないかを確認する。 */
+export interface SolverFoundEvent extends SolverEventBase {
+  readonly type: 'found';
+  readonly grid: SolvedGrid;
+  readonly solvedBy: SolvedBy;
+}
+
+/** unknown は、ほかの解がないことを確認しきれずに止めた場合。 */
+export type SolveUniqueness = 'unique' | 'multiple' | 'unknown';
+
 export interface SolverSolvedEvent extends SolverEventBase {
   readonly type: 'solved';
   readonly grid: SolvedGrid;
   readonly solvedBy: SolvedBy;
+  readonly uniqueness: SolveUniqueness;
 }
 
 export interface SolverContradictionEvent extends SolverEventBase {
   readonly type: 'contradiction';
   readonly message: string;
   readonly target: HintErrorTarget;
-  readonly grid?: Grid;
+  readonly grid: Grid;
 }
 
 export interface SolverUnsolvableEvent extends SolverEventBase {
   readonly type: 'unsolvable';
+}
+
+/** 解が1つも見つからないまま、時間の上限に達した。解がないとは限らない。 */
+export interface SolverTimeoutEvent extends SolverEventBase {
+  readonly type: 'timeout';
 }
 
 export interface SolverInvalidHintsEvent {
@@ -70,23 +86,18 @@ export interface SolverInvalidHintsEvent {
 
 export type SolverEvent =
   | SolverProgressEvent
+  | SolverFoundEvent
   | SolverSolvedEvent
   | SolverContradictionEvent
   | SolverUnsolvableEvent
+  | SolverTimeoutEvent
   | SolverInvalidHintsEvent;
 
 export interface SolvePicrossOptions {
-  readonly progressInterval?: number;
+  readonly timeLimitMs?: number;
 }
 
 export type PicrossSolverGenerator = Generator<SolverEvent, void, void>;
-
-export interface SolveRunnerOptions {
-  readonly maxTrialCount?: number;
-  readonly stepsPerTick?: number;
-}
-
-export type SolveStopReason = 'trial-limit-exceeded' | 'cancelled';
 
 export interface ReplayFrame {
   readonly grid: Grid | SolvedGrid;
@@ -100,6 +111,7 @@ export type SolverStatus =
   | 'running'
   | 'solved'
   | 'unsolvable'
+  | 'timeout'
   | 'contradiction'
   | 'invalid-hints'
   | 'failed';
@@ -112,11 +124,21 @@ export interface UseSolverState {
   readonly count: number;
   readonly stats?: SolverStats;
   readonly solvedBy?: SolvedBy;
+  readonly uniqueness?: SolveUniqueness;
   readonly frames: readonly ReplayFrame[];
 }
 
+/** 計算が終わったときの結果。 */
+export type SolverResult = UseSolverState;
+
+export type SolverWorkerMessage =
+  | { readonly type: 'found'; readonly event: SolverFoundEvent }
+  | { readonly type: 'result'; readonly result: SolverResult };
+
 export interface UseSolverResult extends UseSolverState {
   readonly solve: (hints: PicrossHints) => void;
+  /** 計算を止める。解が見つかっていれば残し、なければ最初の状態に戻す。 */
+  readonly cancel: () => void;
   readonly reset: () => void;
 }
 
